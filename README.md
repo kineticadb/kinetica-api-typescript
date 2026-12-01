@@ -181,7 +181,8 @@ Existing `@kinetica/gpudb` users need no changes yet — see
 | Transport | `http`/`https` | `fetch` | `fetch`, or blocking XHR |
 | Promises / callbacks | yes | yes | yes |
 | Synchronous calls | no | no | **yes, by default** |
-| `User-Agent`, `Cookie` | yes | no (browsers forbid) | no (browsers forbid) |
+| `X-Kinetica-Client` | yes | yes | yes |
+| `Cookie` | yes | no (browsers forbid) | no (browsers forbid) |
 | `FileHandler` local files | yes | no | no |
 | Types | via `dist/types` | via `dist/types` | — |
 
@@ -297,8 +298,8 @@ The `browser` field in `package.json` does two jobs: it redirects the Node
 entry to `dist/browser`, and it swaps one module, `nodeBuiltins`, for a stub
 whose exports are all `undefined`. That module is the only place the API
 imports Node built-ins (`http`, `https`, `url`, `fs`, `path`, `os`, `crypto`),
-and only `NodeHttpTransport`, `FileHandler`'s filesystem methods and the
-User-Agent builder use them, none of which runs in a browser. A bundler
+and only `NodeHttpTransport`, `FileHandler`'s filesystem methods and the OS
+lookup for `X-Kinetica-Client` use them, none of which runs in a browser. A bundler
 therefore never sees an import of a Node built-in, needs no stubs or fallbacks
 for them, and emits no extra chunks.
 
@@ -425,7 +426,7 @@ const db = new GPUdb('http://localhost:9191', {
     headers: { 'X-Trace-Id': 'abc123' },
     session_id: 'shared-sql-session', // share SQL #temp tables; see Sessions
     transport: myTransport,       // see Custom transports
-    client_name: 'my-app',        // prefixes the User-Agent (Node.js)
+    client_name: 'my-app',        // prefixes X-Kinetica-Client
     client_version: '1.0.0',
     getCookie: () => cookie,      // session affinity (Node.js)
     setCookie: value => { cookie = value; },
@@ -434,8 +435,8 @@ const db = new GPUdb('http://localhost:9191', {
 ```
 
 Headers can also be managed after construction. `Accept`, `Authorization`,
-`Content-Type`, `X-Kinetica-Group` and `X-Kinetica-Session` are protected and
-throw if you try to set or remove them:
+`Content-Type`, `X-Kinetica-Client`, `X-Kinetica-Group` and
+`X-Kinetica-Session` are protected and throw if you try to set or remove them:
 
 ```javascript
 db.addHttpHeader('X-Trace-Id', 'abc123');
@@ -484,15 +485,18 @@ A session ID may contain only letters, digits and `-`, as a UUID does.
 
 #### Identifying your application
 
-Under Node.js the client sends a `User-Agent` naming the API, and
-`client_name` / `client_version` prefix it:
+Every request carries an `X-Kinetica-Client` header naming the API and its
+version, and `client_name` / `client_version` prefix it:
 
 ```javascript
-new GPUdb(url, { client_name: 'my-app', client_version: '1.0.0' });
-// User-Agent: my-app/1.0.0 kinetica-api-nodejs/7.2.3.3 (Node.js/22.14.0; linux/6.8.0; x64)
+const db = new GPUdb(url, { client_name: 'my-app', client_version: '1.0.0' });
+db.clientHeader;   // the value sent, which depends on the runtime:
+// X-Kinetica-Client: my-app/1.0.0 kinetica-api-nodejs/7.2.3.6 (Node.js/22.14.0; linux/6.8.0; x64)
+// X-Kinetica-Client: my-app/1.0.0 kinetica-api-js/7.2.3.6 (Browser)
 ```
 
-Browsers forbid setting `User-Agent`, so it is sent from Node.js only.
+The API does not set `User-Agent`, so the HTTP stack's own value is sent
+there unless you set one with `addHttpHeader` under Node.js.
 
 #### Cookies
 

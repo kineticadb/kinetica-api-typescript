@@ -1,6 +1,6 @@
 {
     "name": "@kinetica/gpudb-api",
-    "version": "7.2.3-6",
+    "version": "7.2.3-7",
     "description": "Kinetica Database JavaScript/TypeScript API",
     "main": "dist/node/index.js",
     "module": "dist/esm/index.mjs",

@@ -38,8 +38,8 @@ exports.crypto = exports.os = exports.path = exports.fs = exports.url = exports.
  * The Node.js built-ins the API uses, imported in one place.
  *
  * Only Node-only code paths reach them: NodeHttpTransport, FileHandler's
- * filesystem methods, the User-Agent builder and the session-id fallback,
- * each guarded by a runtime check for Node. A browser build never runs them,
+ * filesystem methods, the OS lookup for the client header and the session-id
+ * fallback, each guarded by a runtime check for Node. A browser build never runs them,
  * so package.json's "browser" field maps this module to
  * nodeBuiltins.browser.ts, whose exports are undefined, and a bundler never
  * sees an import of a Node built-in at all.

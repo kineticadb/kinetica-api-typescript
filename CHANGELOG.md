@@ -2,6 +2,12 @@
 
 ## Version 7.2
 
+### Version 7.2.3.7 - 2026-12-01
+
+#### Changed
+-   Switched client version header from `User-Agent` to `X-Kinetica-Client`.
+
+
 ### Version 7.2.3.6 - 2026-11-12
 
 #### Fixed

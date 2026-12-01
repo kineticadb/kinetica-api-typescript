@@ -2284,6 +2284,7 @@ var __kinetica = (() => {
   }
   __name(basicCredentials, "basicCredentials");
   var SESSION_HEADER = "X-Kinetica-Session";
+  var CLIENT_HEADER = "X-Kinetica-Client";
   var SESSION_ID_USED = "session_id_used";
   var SESSION_DROP_TIMEOUT = 1e4;
   function newSessionId() {
@@ -2428,7 +2429,8 @@ var __kinetica = (() => {
         "Authorization",
         "Content-Type",
         "X-Kinetica-Group",
-        SESSION_HEADER
+        SESSION_HEADER,
+        CLIENT_HEADER
       ];
       this.closed = false;
       const urls = (Array.isArray(url2) ? url2 : [url2]).map((one) => one.replace(/\/+$/, ""));
@@ -2653,9 +2655,6 @@ var __kinetica = (() => {
       try {
         const endpoint = "/drop/session";
         const headers = this.buildHeadersSync(this.usesBinary(endpoint) ? _GPUdb.AVRO_HEADERS : void 0);
-        if (this.userAgent) {
-          headers["User-Agent"] = this.userAgent;
-        }
         const body = this.encodeRequest(endpoint, { options: {} });
         this.sessionCleanup.arm({
           method: "POST",
@@ -2955,41 +2954,46 @@ var __kinetica = (() => {
       })();
     }
     /**
-     * Builds the User-Agent header, cached after the first call.
+     * The `X-Kinetica-Client` header sent with every request, which names
+     * this API and its version to the server:
      *
-     * Node.js only: browsers forbid setting User-Agent, and `fetch` drops it.
-     * Format matches the other Kinetica APIs:
-     *   [client/version ]kinetica-api-nodejs/<ver> (Node.js/x; os/rel; arch)
+     *   [client_name/client_version ]kinetica-api-nodejs/<ver> (Node.js/<ver>; <os>/<release>; <arch>)
+     *   [client_name/client_version ]kinetica-api-js/<ver> (Browser)
+     *
+     * A header of its own rather than `User-Agent`, which browsers forbid a
+     * script to set. The API leaves `User-Agent` alone, so the HTTP stack's
+     * own value goes there unless the caller sets one with `addHttpHeader`.
      */
-    async buildUserAgent() {
-      if (this.userAgent !== void 0) {
-        return this.userAgent || void 0;
-      }
-      if (typeof process === "undefined" || !process.versions?.node) {
-        this.userAgent = "";
-        return void 0;
-      }
-      let release = "";
-      try {
-        release = os.release();
-      } catch {
-      }
-      const platform = `${process.platform}/${release}`;
-      let agent = `kinetica-api-nodejs/${_GPUdb.api_version} (Node.js/${process.version.slice(1)}; ${platform}; ${process.arch})`;
-      if (this.clientName && this.clientVersion) {
-        agent = `${_GPUdb.sanitizeUaToken(this.clientName)}/${_GPUdb.sanitizeUaToken(this.clientVersion)} ${agent}`;
-      }
-      this.userAgent = agent;
-      return agent;
+    get clientHeader() {
+      return this.buildClientHeader();
     }
-    /** Strips characters that do not belong in a User-Agent token. */
-    static sanitizeUaToken(value) {
+    /** Builds the X-Kinetica-Client value, cached after the first call */
+    buildClientHeader() {
+      if (this.clientHeaderValue !== void 0) {
+        return this.clientHeaderValue;
+      }
+      let value;
+      if (typeof process !== "undefined" && process.versions?.node) {
+        let release = "";
+        try {
+          release = os.release();
+        } catch {
+        }
+        value = `kinetica-api-nodejs/${_GPUdb.api_version} (Node.js/${process.version.slice(1)}; ${process.platform}/${release}; ${process.arch})`;
+      } else {
+        value = `kinetica-api-js/${_GPUdb.api_version} (Browser)`;
+      }
+      if (this.clientName && this.clientVersion) {
+        value = `${_GPUdb.sanitizeHeaderToken(this.clientName)}/${_GPUdb.sanitizeHeaderToken(this.clientVersion)} ${value}`;
+      }
+      this.clientHeaderValue = value;
+      return value;
+    }
+    /** Strips characters that do not belong in a product token */
+    static sanitizeHeaderToken(value) {
       return value.replace(/[^\w.\-/ ]/g, "_");
     }
-    /**
-     * Headers common to every request, minus the User-Agent, which needs an
-     * async import under Node and is forbidden in browsers anyway.
-     */
+    /** Headers common to every request this client sends */
     buildHeadersSync(extra) {
       const headers = {
         "Accept": "application/json",
@@ -2998,11 +3002,13 @@ var __kinetica = (() => {
         ...extra ?? {}
       };
       for (const name of Object.keys(headers)) {
-        if (name.toLowerCase() === SESSION_HEADER.toLowerCase()) {
+        const lower = name.toLowerCase();
+        if (lower === SESSION_HEADER.toLowerCase() || lower === CLIENT_HEADER.toLowerCase()) {
           delete headers[name];
         }
       }
       headers[SESSION_HEADER] = this.sessionId;
+      headers[CLIENT_HEADER] = this.buildClientHeader();
       if (this.authorization) {
         headers["Authorization"] = this.authorization;
       }
@@ -3014,14 +3020,9 @@ var __kinetica = (() => {
       }
       return headers;
     }
-    /** Headers common to every request this client sends. */
+    /** The promise form of buildHeadersSync, for the async request path */
     async buildHeaders(extra) {
-      const headers = this.buildHeadersSync(extra);
-      const agent = await this.buildUserAgent();
-      if (agent) {
-        headers["User-Agent"] = agent;
-      }
-      return headers;
+      return this.buildHeadersSync(extra);
     }
     /** Applies a transform to a result that may be a value or a promise. */
     afterResponse(result, transform) {
@@ -14606,13 +14607,13 @@ var __kinetica = (() => {
       }
     }
   };
-  GPUdb.VERSION = "7.2.3.6";
+  GPUdb.VERSION = "7.2.3.7";
   GPUdb.END_OF_SET = END_OF_SET;
   GPUdb.encode = encode;
   GPUdb.decode = decode;
   GPUdb.decode_regular = decodeRegular;
   GPUdb.decode_no_inf_nan = decodeNoInfNan;
-  GPUdb.api_version = "7.2.3.6";
+  GPUdb.api_version = "7.2.3.7";
   GPUdb.Type = Type;
   GPUdb.RingList = RingList;
   GPUdb.HA_FAILOVER_ORDER = Object.freeze({
