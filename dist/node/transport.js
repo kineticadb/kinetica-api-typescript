@@ -248,6 +248,10 @@ class NodeHttpTransport {
             // the socket teardown that follows must not reject it again with
             // its own error
             let abandoned = false;
+            // Set once every byte of the request has been handed to the
+            // connection; a failure after that may leave the server holding
+            // the whole request
+            let writtenInFull = false;
             const req = httpModule.request(requestOptions, (res) => {
                 const chunks = [];
                 let received = 0;
@@ -301,8 +305,12 @@ class NodeHttpTransport {
                     });
                 });
             });
+            req.on('finish', () => {
+                writtenInFull = true;
+            });
             req.on('error', (err) => {
                 if (!abandoned) {
+                    err.writtenInFull = writtenInFull;
                     reject(err);
                 }
             });

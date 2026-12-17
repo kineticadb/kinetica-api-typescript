@@ -69,6 +69,17 @@ export interface HttpResponse {
 }
 
 export interface HttpTransport {
+    /**
+     * Sends a request and resolves with its response, whatever the status;
+     * a rejection is a failure to get one. The transport may set
+     * `writtenInFull` on the error it rejects with -- `true` where the whole
+     * request body had been handed to the connection, `false` where it had
+     * not -- which the client reads to decide whether the server can have
+     * acted on the request: one not written in full is re-sent, one that was
+     * is re-sent only if safe to repeat, and an error that says nothing is
+     * taken as written in full. NodeHttpTransport marks its errors; a
+     * browser's fetch cannot tell.
+     */
     request(options: HttpRequestOptions): Promise<HttpResponse>;
     /**
      * Blocking counterpart of `request`, where the environment can provide
@@ -333,6 +344,10 @@ export class NodeHttpTransport implements HttpTransport {
             // the socket teardown that follows must not reject it again with
             // its own error
             let abandoned = false;
+            // Set once every byte of the request has been handed to the
+            // connection; a failure after that may leave the server holding
+            // the whole request
+            let writtenInFull = false;
 
             const req = httpModule.request(requestOptions, (res) => {
                 const chunks: Buffer[] = [];
@@ -394,8 +409,12 @@ export class NodeHttpTransport implements HttpTransport {
                 });
             });
 
+            req.on('finish', () => {
+                writtenInFull = true;
+            });
             req.on('error', (err) => {
                 if (!abandoned) {
+                    (err as { writtenInFull?: boolean }).writtenInFull = writtenInFull;
                     reject(err);
                 }
             });

@@ -90,6 +90,12 @@ export class RingList<T> {
         return this.getCurrentItem();
     }
 
+    /** Moves back to the first item and returns it. */
+    reset(): T {
+        this.currentIndex = 0;
+        return this.getCurrentItem();
+    }
+
     getItems(): T[] {
         return [...this.items];
     }

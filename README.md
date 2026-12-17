@@ -422,6 +422,7 @@ const db = new GPUdb('http://localhost:9191', {
     timeout: 30000,               // milliseconds; 0 (default) means no timeout
     job_endpoints: false,         // wrap long ALTERs in /create/job; false (default) = call directly
     job_timeout: 600000,          // ms to poll a job-wrapped endpoint; 0 (default) = no deadline
+    max_retries: 3,               // re-sends to one server before failing over; see Failover
     max_response_bytes: 67108864, // 0 (default) means no ceiling
     headers: { 'X-Trace-Id': 'abc123' },
     session_id: 'shared-sql-session', // share SQL #temp tables; see Sessions
@@ -675,10 +676,28 @@ the job — the server keeps running it.
 When constructed with several URLs, the client keeps them in a ring and starts
 at a random index, spreading load across the cluster. A request that fails at
 the **transport** level is retried against the next URL until every URL has
-been tried; only then does it reject.
+been tried; only then does it reject, naming each URL tried and what went
+wrong there, in order, with the first failure as the error's `cause` and its
+`code` carried across. Requests
+in flight together share the ring: one whose URL another has already left
+behind continues on the URL the ring moved to, so each request tries each URL
+at most once.
+
+A failure a second attempt may get past — a refused connection, a `502`,
+`503` or `504`, a rank still rebuilding its HA client — is first re-sent to
+the same server, up to `max_retries` times (3 by default), and only then taken
+to the next URL. A request the server may have applied, one that timed out or
+lost its connection after it was sent, is not re-sent but fails over at once,
+except file listings and the reads the client makes itself, which change
+nothing. A rank rebuilding its HA client is waited for before each re-send:
+1 s, then twice as long each time, up to 8 s.
 
 Errors reported by the server itself do **not** trigger failover — a missing
-table is a real answer, not a reason to try another node.
+table is a real answer, not a reason to try another node — nor do a refused
+login, a certificate the client does not trust, or any other failure every
+server would repeat. The exceptions are replies about the cluster's own state,
+such as a shutdown or a rank that failed while handling the request, which
+fail over.
 
 ```javascript
 const db = new GPUdb([

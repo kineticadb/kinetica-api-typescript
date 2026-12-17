@@ -257,6 +257,7 @@ var __kinetica = (() => {
         };
         const limit = options.maxResponseBytes ?? 0;
         let abandoned = false;
+        let writtenInFull = false;
         const req = httpModule.request(requestOptions, (res) => {
           const chunks = [];
           let received = 0;
@@ -305,8 +306,12 @@ var __kinetica = (() => {
             });
           });
         });
+        req.on("finish", () => {
+          writtenInFull = true;
+        });
         req.on("error", (err) => {
           if (!abandoned) {
+            err.writtenInFull = writtenInFull;
             reject(err);
           }
         });
@@ -378,6 +383,11 @@ var __kinetica = (() => {
     }
     next() {
       this.currentIndex = (this.currentIndex + 1) % this.items.length;
+      return this.getCurrentItem();
+    }
+    /** Moves back to the first item and returns it. */
+    reset() {
+      this.currentIndex = 0;
       return this.getCurrentItem();
     }
     getItems() {
@@ -2259,6 +2269,10 @@ var __kinetica = (() => {
     if (code !== void 0) {
       flattened.code = code;
     }
+    const writtenInFull = err.writtenInFull;
+    if (writtenInFull !== void 0) {
+      flattened.writtenInFull = writtenInFull;
+    }
     return flattened;
   }
   __name(toError, "toError");
@@ -2348,9 +2362,285 @@ var __kinetica = (() => {
     DEFAULT_SYNC = value;
   }
   __name(setDefaultSync, "setDefaultSync");
+  var SERVER_STATE_MESSAGES = Object.freeze([
+    "System shutting down",
+    "Unavailable: Draining HA queue",
+    "Kinetica is exiting",
+    "Connection refused",
+    "Connection reset",
+    "system-limited-fatal",
+    "Kinetica is offline",
+    "Query planner is not running",
+    "Kinetica is starting up",
+    "Kinetica is currently unable to process this message",
+    "Kinetica is restricted to admin users only",
+    "Unexpected end of file from server"
+  ]);
+  var RetryRules = class _RetryRules {
+    static {
+      __name(this, "RetryRules");
+    }
+    /**
+     * Whether a failure to send is a certificate, trust or TLS protocol
+     * problem, which is reported to the caller without a re-send or a
+     * fail-over.
+     */
+    static isTlsFailure(failure) {
+      const code = _RetryRules.codeOf(failure);
+      if (code === void 0 || _RetryRules.CONNECT_FAILURE_CODES.has(code)) {
+        return false;
+      }
+      if (_RetryRules.TLS_FAILURE_CODES.has(code)) {
+        return true;
+      }
+      if (code === "EPROTO" || code.startsWith("ERR_SSL_") || code.startsWith("ERR_TLS_")) {
+        return !_RetryRules.HANDSHAKE_CUT_OFF_MESSAGE.test(failure.message);
+      }
+      return false;
+    }
+    /**
+     * How a request whose sending failed, before any response arrived, is
+     * re-sent: always where nothing reached the server or the request was
+     * lost before it was written in full, since it cannot have been
+     * applied; otherwise only if a second copy is harmless.
+     *
+     * @param failure - what sending the request failed with
+     * @param writtenInFull - whether the whole request had been handed to
+     *     the connection, where the transport can say
+     */
+    static ofSendFailure(failure, writtenInFull) {
+      const code = _RetryRules.codeOf(failure);
+      if (code !== void 0 && _RetryRules.CONNECT_FAILURE_CODES.has(code) || writtenInFull === false) {
+        return "always";
+      }
+      return "if_repeatable";
+    }
+    /**
+     * What the client does with a reply that failed, decided by what the
+     * server said before its status.
+     */
+    static ofReply(status, statusText, message) {
+      if (_RetryRules.RANK_NOT_READY_MESSAGE.test(message)) {
+        return "rank_not_ready";
+      }
+      if (_RetryRules.isServerState(status, statusText, message)) {
+        return "fail_over";
+      }
+      if (message.indexOf(_RetryRules.HEAD_HOST_MANAGER_ONLY_MESSAGE) !== -1) {
+        return "report";
+      }
+      if (_RetryRules.isRankFailure(status, statusText, message)) {
+        return "rank_failure";
+      }
+      switch (status) {
+        case 502:
+        case 503:
+        case 504:
+          return "resend";
+        case 500:
+          return "fail_over";
+        default:
+          return "report";
+      }
+    }
+    /**
+     * How long to wait before re-sending a request a rank was not ready for:
+     * FIRST_RESEND_WAIT_MS before the first re-send, twice as long before
+     * each after it, and at most MAX_RESEND_WAIT_MS. A rank takes seconds to
+     * rebuild its HA client, so the waits are what let a request's budget of
+     * re-sends outlast the rebuild.
+     *
+     * @param waitsSoFar - how many times this request has already waited
+     * @returns the wait, in milliseconds
+     */
+    static resendWaitMillis(waitsSoFar) {
+      const wait = _RetryRules.FIRST_RESEND_WAIT_MS * Math.pow(2, Math.min(waitsSoFar, 30));
+      return Math.min(wait, _RetryRules.MAX_RESEND_WAIT_MS);
+    }
+    /** Whether a request to `endpoint` is repeatable whoever sends it. */
+    static isRepeatableEndpoint(endpoint) {
+      return _RetryRules.REPEATABLE_ENDPOINTS.some((repeatable) => endpoint.endsWith(repeatable));
+    }
+    /** Whether a reply reports a server state that a second copy would meet again. */
+    static isServerState(status, statusText, message) {
+      if (SERVER_STATE_MESSAGES.some((state) => message.indexOf(state) !== -1)) {
+        return true;
+      }
+      return status === 503 && _RetryRules.SERVER_STATE_REASONS.indexOf(statusText.trim().toLowerCase()) !== -1;
+    }
+    /** Whether a reply reports that a rank failed while handling the request. */
+    static isRankFailure(status, statusText, message) {
+      if (_RetryRules.RANK_FAILURE_MESSAGE.test(message)) {
+        return true;
+      }
+      return status === 503 && statusText.trim().toLowerCase() === _RetryRules.RANK_FAILURE_REASON;
+    }
+    /** The error's `code`, where it carries one. */
+    static codeOf(failure) {
+      const code = failure.code;
+      return typeof code === "string" ? code : void 0;
+    }
+  };
+  RetryRules.SERVER_STATE_REASONS = [
+    "exiting",
+    "offline",
+    "starting",
+    "rank down",
+    "admin only",
+    "system limited",
+    "migrating",
+    "irrecoverable"
+  ];
+  RetryRules.HEAD_HOST_MANAGER_ONLY_MESSAGE = "only accessible from head host manager";
+  RetryRules.RANK_FAILURE_MESSAGE = /Rank \d+ non-responsive|Failed to send insert request to other rank|failed to process MH insert redirect/;
+  RetryRules.RANK_FAILURE_REASON = "network error";
+  RetryRules.RANK_NOT_READY_MESSAGE = /Unavailable: (?:Producer not available|Consumer not created)/;
+  RetryRules.FIRST_RESEND_WAIT_MS = 1e3;
+  RetryRules.MAX_RESEND_WAIT_MS = 8e3;
+  RetryRules.REPEATABLE_ENDPOINTS = ["/show/files", "/show/directories"];
+  RetryRules.CONNECT_FAILURE_CODES = /* @__PURE__ */ new Set([
+    "ECONNREFUSED",
+    "ENOTFOUND",
+    "EAI_AGAIN",
+    "EAI_FAIL",
+    "EAI_NONAME",
+    "EHOSTUNREACH",
+    "ENETUNREACH",
+    "EHOSTDOWN",
+    "ENETDOWN",
+    "EADDRNOTAVAIL",
+    "ETIMEDOUT",
+    "ERR_TLS_HANDSHAKE_TIMEOUT"
+  ]);
+  RetryRules.TLS_FAILURE_CODES = /* @__PURE__ */ new Set([
+    "CERT_HAS_EXPIRED",
+    "CERT_NOT_YET_VALID",
+    "CERT_REVOKED",
+    "CERT_UNTRUSTED",
+    "CERT_REJECTED",
+    "CERT_SIGNATURE_FAILURE",
+    "CERT_CHAIN_TOO_LONG",
+    "DEPTH_ZERO_SELF_SIGNED_CERT",
+    "SELF_SIGNED_CERT_IN_CHAIN",
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "UNABLE_TO_GET_ISSUER_CERT",
+    "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+    "UNABLE_TO_GET_CRL",
+    "UNABLE_TO_DECRYPT_CERT_SIGNATURE",
+    "UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY",
+    "HOSTNAME_MISMATCH",
+    "ERR_TLS_CERT_ALTNAME_INVALID",
+    "ERR_TLS_CERT_ALTNAME_FORMAT"
+  ]);
+  RetryRules.HANDSHAKE_CUT_OFF_MESSAGE = /terminated the handshake|peer shut down|connection reset|broken pipe|unexpected end of|unexpected eof|closed by remote host|socket hang up/i;
+  var RequestRetries = class {
+    static {
+      __name(this, "RequestRetries");
+    }
+    constructor(budget, repeatable) {
+      this.budget = budget;
+      this.repeatable = repeatable;
+      this.resends = 0;
+      this.waits = 0;
+    }
+    /**
+     * Spends one re-send, where the budget and `action` allow one, and says
+     * how long to wait before it: 0 but for a rank not ready. Undefined
+     * where the request is not sent to this server again.
+     */
+    nextResend(action) {
+      const allowed = action === "always" || action === "after_wait" || action === "if_repeatable" && this.repeatable;
+      if (!allowed || this.resends >= this.budget) {
+        return void 0;
+      }
+      this.resends++;
+      return action === "after_wait" ? RetryRules.resendWaitMillis(this.waits++) : 0;
+    }
+  };
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  __name(sleep, "sleep");
+  var RingTrip = class {
+    static {
+      __name(this, "RingTrip");
+    }
+    constructor(origin, start) {
+      this.causes = [];
+      this.origin = origin;
+      this.start = start;
+    }
+    /** Records a cause met on a cluster, after those met before it. */
+    met(url2, cause) {
+      this.causes.push({ url: url2, cause });
+    }
+    /** The causes met so far, the first first, for a report. */
+    causesMet() {
+      return this.causes.map((met) => `${met.url}: ${met.cause.message}`).join("; then ");
+    }
+    /**
+     * The operation's failure once no further fail-over is made: every cause
+     * met, the first first, then `refusal`, why the walk stopped. The cause
+     * met first is the diagnosis, so it is also the error's `cause`, and its
+     * `code` is carried across, since callers branch on that more often than
+     * they parse text.
+     */
+    report(refusal) {
+      const first = this.causes[0]?.cause;
+      const error = new Error(`${this.causesMet()}; ${refusal.message}`);
+      error.cause = first;
+      const code = first?.code;
+      if (code !== void 0) {
+        error.code = code;
+      }
+      return error;
+    }
+  };
   var GPUdb = class _GPUdb {
     static {
       __name(this, "GPUdb");
+    }
+    /**
+     * Encodes a JSON object, or an array of them, into JSON string(s).
+     *
+     * @param data  an object, or an array of objects
+     * @returns the JSON text of the object, or one string per object
+     */
+    static encode(data) {
+      return encode(data);
+    }
+    /**
+     * Decodes JSON string(s) into objects.
+     *
+     * Throws on malformed input, as {@link decode_regular} and
+     * {@link decode_no_inf_nan} do.
+     *
+     * @param data  JSON text, or an array of JSON texts
+     * @returns the decoded object, or one object per string
+     */
+    static decode(data) {
+      return decode(data);
+    }
+    /**
+     * Decodes JSON string(s) with no special handling of Infinity or NaN;
+     * faster than {@link decode_no_inf_nan}.
+     *
+     * @param data  JSON text, or an array of JSON texts
+     * @returns the decoded object, or one object per string
+     */
+    static decode_regular(data) {
+      return decodeRegular(data);
+    }
+    /**
+     * Decodes JSON string(s), turning the quoted values "Infinity",
+     * "-Infinity" and "NaN" into null. Noticeably slower than
+     * {@link decode_regular}, since every value passes through a reviver.
+     *
+     * @param data  JSON text, or an array of JSON texts
+     * @returns the decoded object, or one object per string
+     */
+    static decode_no_inf_nan(data) {
+      return decodeNoInfNan(data);
     }
     /**
      * Normalizes the `ha_failover_order` option, defaulting to sequential.
@@ -2399,17 +2689,6 @@ var __kinetica = (() => {
       return ordered;
     }
     /**
-     * Whether a server message names a recoverable condition, and so should
-     * fail over rather than being returned to the caller.
-     */
-    static isFailoverMessage(message) {
-      if (message === void 0 || message === null) {
-        return false;
-      }
-      const text = String(message);
-      return _GPUdb.FAILOVER_TRIGGER_MESSAGES.some((trigger) => text.includes(trigger));
-    }
-    /**
      * Whether a response body is empty. Nothing where a parseable response was
      * expected means the cluster did not serve the request, so another may.
      */
@@ -2423,6 +2702,8 @@ var __kinetica = (() => {
      * @param options - Configuration options
      */
     constructor(url2, options = {}) {
+      this.ownReads = /* @__PURE__ */ new WeakSet();
+      this.numClusterSwitches = 0;
       this.tableTypes = /* @__PURE__ */ new Map();
       this.protectedHeaders = [
         "Accept",
@@ -2446,6 +2727,10 @@ var __kinetica = (() => {
       this.password = options.password ?? "";
       this.oauthToken = options.oauth_token ?? "";
       this.timeout = options.timeout ?? 0;
+      this.maxRetries = options.max_retries ?? _GPUdb.DEFAULT_MAX_RETRIES;
+      if (typeof this.maxRetries !== "number" || !(this.maxRetries >= 0)) {
+        throw new Error(`Invalid 'max_retries' option: '${options.max_retries}'; must be 0 or more`);
+      }
       this.jobTimeout = options.job_timeout ?? 0;
       this.jobEndpoints = _GPUdb.resolveJobEndpoints(options.job_endpoints);
       this.maxResponseBytes = options.max_response_bytes ?? 0;
@@ -2921,7 +3206,7 @@ var __kinetica = (() => {
         });
         request[fields.json] = [];
       }, "encodeInto");
-      const showTable = { table_name: tableName, options: {} };
+      const showTable = this.ownRead({ table_name: tableName, options: {} });
       if (this.blocks(endpoint, wantsCallback)) {
         try {
           let type = this.tableTypes.get(tableName);
@@ -3064,13 +3349,261 @@ var __kinetica = (() => {
       return [];
     }
     /**
+     * Starts a ring trip for an operation beginning now, on the current
+     * cluster; see RingTrip.
+     */
+    startRingTrip() {
+      return new RingTrip(this.urls.getCurrentItem(), this.numClusterSwitches);
+    }
+    /**
+     * Switches to the next cluster for an operation whose request failed on
+     * `failedUrl`, within the operation's ring trip. Refuses once the trip is
+     * spent -- the fail-overs since it began, this operation's and others',
+     * reach one fewer than the ring has clusters, so every cluster has been
+     * tried -- or once the walk returns to the cluster the trip began on. On
+     * either, the ring is put back at its first URL before the refusal is
+     * thrown, so the next operation starts from the front of the list rather
+     * than from the far side of a ring that just failed.
+     *
+     * A ring another request has already moved off `failedUrl` is adopted
+     * where it stands: that request's fail-over counts toward this trip, and
+     * moving the ring again would skip the cluster it chose.
+     *
+     * @returns the URL to try next
+     */
+    switchUrl(failedUrl, trip) {
+      const switchesSinceStart = this.numClusterSwitches - trip.start;
+      if (switchesSinceStart >= this.urls.size() - 1) {
+        this.urls.reset();
+        throw new Error("Every cluster in the ring has been tried; URLs attempted: " + _GPUdb.describeUrls(this.urls.getItems()));
+      }
+      if (switchesSinceStart > 0 && this.urls.getCurrentItem() !== failedUrl) {
+        return this.urls.getCurrentItem();
+      }
+      const next = this.urls.next();
+      this.numClusterSwitches++;
+      if (next === trip.origin) {
+        this.urls.reset();
+        throw new Error("Circled back to original URL; no clusters available for fail-over among these: " + _GPUdb.describeUrls(this.urls.getItems()));
+      }
+      return next;
+    }
+    /**
+     * Records `cause`, met on `url`, on the operation's trip and moves to the
+     * next cluster. Once no further fail-over is made, throws the trip's
+     * report instead: every cause met, the first first, then why the walk
+     * stopped, with the first cause as the error's `cause`. With one URL
+     * there is no ring to walk, so `cause` itself is thrown, as the transport
+     * raised it: its class, `code` and any per-address `errors` reach the
+     * caller as they are.
+     *
+     * @returns the URL to try next
+     */
+    failOver(url2, cause, trip) {
+      if (this.urls.size() === 1) {
+        throw cause;
+      }
+      trip.met(url2, cause);
+      try {
+        return this.switchUrl(url2, trip);
+      } catch (refusal) {
+        throw trip.report(toError(refusal));
+      }
+    }
+    /** The ring's URLs as one bracketed list, for a report. */
+    static describeUrls(urls) {
+      return `[${urls.join(", ")}]`;
+    }
+    /**
+     * Marks a request as a read the client sends itself -- its own
+     * `/show/table` before a binary insert -- which changes nothing on the
+     * server, so a second copy is harmless and it may be re-sent after a
+     * failure that leaves the first copy's outcome unknown.
+     */
+    ownRead(request) {
+      this.ownReads.add(request);
+      return request;
+    }
+    /** Whether a second copy of a request is harmless; see RetryRules. */
+    isRepeatable(endpoint, request) {
+      return RetryRules.isRepeatableEndpoint(endpoint) || this.ownReads.has(request);
+    }
+    /** The options of one POST of `body` to `endpoint` on `url`. */
+    postOptions(url2, endpoint, headers, body) {
+      return {
+        method: "POST",
+        url: url2 + endpoint,
+        headers,
+        ...typeof body === "string" ? { body } : { bytes: body, responseType: "binary" },
+        timeout: this.timeout,
+        maxResponseBytes: this.maxResponseBytes
+      };
+    }
+    /**
+     * Classifies a failure to send a request, met before any response
+     * arrived. A certificate, trust or TLS protocol problem is reported:
+     * every attempt, and every cluster, presents the same problem. Anything
+     * else is re-sent as RetryRules decides from whether the request was
+     * written in full, which the transport may say on the error.
+     */
+    static sendFailure(err) {
+      const cause = toError(err);
+      if (RetryRules.isTlsFailure(cause)) {
+        return { ok: false, cause, action: "report" };
+      }
+      const writtenInFull = cause.writtenInFull;
+      return {
+        ok: false,
+        cause,
+        action: RetryRules.ofSendFailure(cause, typeof writtenInFull === "boolean" ? writtenInFull : void 0)
+      };
+    }
+    /** Classifies a reply that failed, as RetryRules decides what the client does with it. */
+    static replyFailure(response, message, cause) {
+      switch (RetryRules.ofReply(response.status, response.statusText, message)) {
+        case "resend":
+          return { ok: false, cause, action: "always" };
+        case "rank_not_ready":
+          return { ok: false, cause, action: "after_wait" };
+        case "fail_over":
+          return { ok: false, cause, action: "never" };
+        case "rank_failure":
+          return { ok: false, cause, action: "if_repeatable" };
+        default:
+          return { ok: false, cause, action: "report" };
+      }
+    }
+    /**
+     * The message a reply outside the envelope statuses carries: the
+     * server's, where the body is still its JSON envelope, else none.
+     */
+    static replyMessage(response) {
+      const text = response.body || (response.bytes !== void 0 ? new TextDecoder().decode(response.bytes) : "");
+      if (_GPUdb.isEmptyBody(text)) {
+        return "";
+      }
+      try {
+        const envelope = JSON.parse(text);
+        return typeof envelope?.message === "string" ? envelope.message : "";
+      } catch {
+        return "";
+      }
+    }
+    /**
+     * Turns a reply into its payload, or into the failure and what the client
+     * does about it.
+     */
+    receive(endpoint, response, binary) {
+      this.captureCookie(response);
+      if (response.status !== 200 && response.status !== 400) {
+        const message = _GPUdb.replyMessage(response);
+        const described = `Request failed with HTTP ${response.status} (${response.statusText})` + (message !== "" ? `: ${message}` : "");
+        return _GPUdb.replyFailure(response, message, new Error(described));
+      }
+      if (binary && response.bytes !== void 0 ? response.bytes.length === 0 : _GPUdb.isEmptyBody(response.body)) {
+        return { ok: false, cause: new Error("Empty response from server"), action: "if_repeatable" };
+      }
+      try {
+        const payload = binary ? this.unwrapBinaryResponse(endpoint, response) : this.unwrapResponse(response.body, response.headers);
+        this.noteSessionUsed(payload);
+        return { ok: true, value: payload };
+      } catch (err) {
+        const cause = err instanceof Error ? err : new Error(String(err));
+        return _GPUdb.replyFailure(response, cause.message, cause);
+      }
+    }
+    /** One attempt at a request, on `url`. */
+    async attemptAsync(url2, endpoint, headers, body, binary) {
+      let response;
+      try {
+        response = await this.transport.request(this.postOptions(url2, endpoint, headers, body));
+      } catch (err) {
+        if (err instanceof ResponseTooLargeError) {
+          throw err;
+        }
+        return _GPUdb.sendFailure(err);
+      }
+      return this.receive(endpoint, response, binary);
+    }
+    /** Blocking counterpart of attemptAsync, for legacy browser code. */
+    attemptSync(url2, endpoint, headers, body, binary) {
+      let response;
+      try {
+        response = this.transport.requestSync(this.postOptions(url2, endpoint, headers, body));
+      } catch (err) {
+        if (err instanceof ResponseTooLargeError) {
+          throw err;
+        }
+        return _GPUdb.sendFailure(err);
+      }
+      return this.receive(endpoint, response, binary);
+    }
+    /**
+     * Sends a request until it succeeds or is reported: on each cluster of
+     * the request's ring trip, re-sent to the same server as its budget of
+     * `max_retries` and RetryRules allow, waiting first where a rank is not
+     * ready; then failed over, until the trip is spent.
+     */
+    async drive(repeatable, attempt) {
+      const trip = this.startRingTrip();
+      let url2 = trip.origin;
+      for (; ; ) {
+        const retries = new RequestRetries(this.maxRetries, repeatable);
+        for (; ; ) {
+          const outcome = await attempt(url2);
+          if (outcome.ok) {
+            return outcome.value;
+          }
+          if (outcome.action === "report") {
+            throw outcome.cause;
+          }
+          const wait = retries.nextResend(outcome.action);
+          if (wait === void 0) {
+            url2 = this.failOver(url2, outcome.cause, trip);
+            break;
+          }
+          if (wait > 0) {
+            await sleep(wait);
+          }
+        }
+      }
+    }
+    /**
+     * Blocking counterpart of drive, for legacy browser code. A rank not
+     * ready is re-sent to at once: the blocking path has no way to wait that
+     * does not freeze the page.
+     */
+    driveSync(repeatable, attempt) {
+      const trip = this.startRingTrip();
+      let url2 = trip.origin;
+      for (; ; ) {
+        const retries = new RequestRetries(this.maxRetries, repeatable);
+        for (; ; ) {
+          const outcome = attempt(url2);
+          if (outcome.ok) {
+            return outcome.value;
+          }
+          if (outcome.action === "report") {
+            throw outcome.cause;
+          }
+          if (retries.nextResend(outcome.action) === void 0) {
+            url2 = this.failOver(url2, outcome.cause, trip);
+            break;
+          }
+        }
+      }
+    }
+    /**
      * Submits a request to the server.
      *
-     * If more than one URL was given to the constructor, a request that fails
-     * at the transport level (connection refused, timeout, unexpected HTTP
-     * status) is retried against the next URL in the ring until every URL has
-     * been tried. Errors reported by the server itself are returned to the
-     * caller immediately, without failing over.
+     * A request that fails in a way a second attempt may get past -- a
+     * refused connection, a gateway or server that could not take it, a rank
+     * still rebuilding its HA client -- is re-sent to the same server up to
+     * `max_retries` times, then tried against the next URL in the ring until
+     * every URL has been tried. A request the server may have applied is not
+     * re-sent. A rejection every server would repeat -- an application
+     * error, a refused login, a certificate the client does not trust -- is
+     * returned to the caller at once, without failing over.
      *
      * Endpoints listed in the `job_endpoints` option are submitted as jobs
      * instead, so the HTTP request does not have to stay open for the
@@ -3106,50 +3639,7 @@ var __kinetica = (() => {
       const binary = this.usesBinary(endpoint);
       const headers = this.buildHeadersSync(binary ? _GPUdb.AVRO_HEADERS : void 0);
       const body = this.encodeRequest(endpoint, request);
-      const initialUrl = this.urls.getCurrentItem();
-      let lastError = new Error("Request failed");
-      do {
-        const url2 = this.urls.getCurrentItem();
-        let response;
-        try {
-          response = this.transport.requestSync({
-            method: "POST",
-            url: url2 + endpoint,
-            headers,
-            ...typeof body === "string" ? { body } : { bytes: body, responseType: "binary" },
-            timeout: this.timeout,
-            maxResponseBytes: this.maxResponseBytes
-          });
-        } catch (err) {
-          if (err instanceof ResponseTooLargeError) {
-            throw err;
-          }
-          lastError = toError(err);
-          continue;
-        }
-        this.captureCookie(response);
-        if (response.status !== 200 && response.status !== 400) {
-          lastError = new Error(`Request failed with HTTP ${response.status} (${response.statusText})`);
-          continue;
-        }
-        if (binary && response.bytes !== void 0 ? response.bytes.length === 0 : _GPUdb.isEmptyBody(response.body)) {
-          lastError = new Error("Empty response from server");
-          continue;
-        }
-        try {
-          const payload = binary ? this.unwrapBinaryResponse(endpoint, response) : this.unwrapResponse(response.body, response.headers);
-          this.noteSessionUsed(payload);
-          return payload;
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          if (!_GPUdb.isFailoverMessage(message)) {
-            throw err;
-          }
-          lastError = err instanceof Error ? err : new Error(message);
-          continue;
-        }
-      } while (this.urls.next() !== initialUrl);
-      throw lastError;
+      return this.driveSync(this.isRepeatable(endpoint, request), (url2) => this.attemptSync(url2, endpoint, headers, body, binary));
     }
     async submitRequestAsync(endpoint, request) {
       if (this.jobEndpoints.indexOf(endpoint) !== -1) {
@@ -3158,50 +3648,7 @@ var __kinetica = (() => {
       const binary = this.usesBinary(endpoint);
       const headers = await this.buildHeaders(binary ? _GPUdb.AVRO_HEADERS : void 0);
       const body = this.encodeRequest(endpoint, request);
-      const initialUrl = this.urls.getCurrentItem();
-      let lastError = new Error("Request failed");
-      do {
-        const url2 = this.urls.getCurrentItem();
-        let response;
-        try {
-          response = await this.transport.request({
-            method: "POST",
-            url: url2 + endpoint,
-            headers,
-            ...typeof body === "string" ? { body } : { bytes: body, responseType: "binary" },
-            timeout: this.timeout,
-            maxResponseBytes: this.maxResponseBytes
-          });
-        } catch (err) {
-          if (err instanceof ResponseTooLargeError) {
-            throw err;
-          }
-          lastError = toError(err);
-          continue;
-        }
-        this.captureCookie(response);
-        if (response.status !== 200 && response.status !== 400) {
-          lastError = new Error(`Request failed with HTTP ${response.status} (${response.statusText})`);
-          continue;
-        }
-        if (binary && response.bytes !== void 0 ? response.bytes.length === 0 : _GPUdb.isEmptyBody(response.body)) {
-          lastError = new Error("Empty response from server");
-          continue;
-        }
-        try {
-          const payload = binary ? this.unwrapBinaryResponse(endpoint, response) : this.unwrapResponse(response.body, response.headers);
-          this.noteSessionUsed(payload);
-          return payload;
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          if (!_GPUdb.isFailoverMessage(message)) {
-            throw err;
-          }
-          lastError = err instanceof Error ? err : new Error(message);
-          continue;
-        }
-      } while (this.urls.next() !== initialUrl);
-      throw lastError;
+      return this.drive(this.isRepeatable(endpoint, request), (url2) => this.attemptAsync(url2, endpoint, headers, body, binary));
     }
     /**
      * Runs an endpoint as a job: /create/job, then /get/job until it finishes.
@@ -3331,10 +3778,7 @@ var __kinetica = (() => {
         query.append(key, String(value));
       }
       const headers = await this.buildHeaders({ "Accept": "image/*" });
-      const initialUrl = this.urls.getCurrentItem();
-      let lastError = new Error("Request failed");
-      do {
-        const url2 = this.urls.getCurrentItem();
+      return this.drive(false, async (url2) => {
         let response;
         try {
           response = await this.transport.request({
@@ -3349,23 +3793,20 @@ var __kinetica = (() => {
           if (err instanceof ResponseTooLargeError) {
             throw err;
           }
-          lastError = toError(err);
-          continue;
+          return _GPUdb.sendFailure(err);
         }
         this.captureCookie(response);
         const isWmsException = response.status === 400 && isWmsExceptionBody(response.headers);
         if (response.status !== 200 && !isWmsException) {
-          lastError = new Error(`Request failed with HTTP ${response.status} (${response.statusText})`);
-          continue;
+          return _GPUdb.replyFailure(response, "", new Error(`Request failed with HTTP ${response.status} (${response.statusText})`));
         }
         const image = response.bytes ?? new Uint8Array();
         const reportedTime = response.headers["x-request-time-secs"];
         if (reportedTime !== void 0) {
           image.request_time_secs = Number(reportedTime);
         }
-        return image;
-      } while (this.urls.next() !== initialUrl);
-      throw lastError;
+        return { ok: true, value: image };
+      });
     }
     /**
      * Adds a host to an existing cluster.
@@ -5727,7 +6168,7 @@ var __kinetica = (() => {
      * or not.
      *
      * @param table_name Table on which the operation will be performed. Must be an existing table or view, in [schema_name.]table_name format, using standard name resolution rules.
-     * @param column_alterations List of alter table add/delete/change column requests - all for the same table. Each request is a map that includes 'column_name', 'action' and the options specific for the action. Note that the same options as in alter table requests but in the same map as the column name and the action. For example: [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_1','action':'add_column', 'type':'int','default_value':'1'}].
+     * @param column_alterations List of alter table add/delete/change column requests - all for the same table. Each request is a map that includes 'column_name', 'action' and the options specific for the action. Note that the same options as in alter table requests but in the same map as the column name and the action. A column added or renamed in the request cannot take the name of a column the table already has, even one that another change in the same request deletes or renames. For example: [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_3','action':'add_column', 'column_type':'int','column_default_value':'1'}].
      * @param options Optional parameters.
      * @param callback Optional callback function
      * @returns Promise<Types.AlterTableColumnsResponse> - Promise resolving to the response
@@ -5954,7 +6395,7 @@ var __kinetica = (() => {
      *
      * Returns information about the requested table WAL modifications.
      *
-     * @param table_names List of tables to modify. An asterisk changes the system settings.
+     * @param table_names List of tables to modify. An asterisk changes the system settings, which a table takes when it is created, and the settings of every table whose settings were not set for that table.
      * @param options Optional parameters.
      * @param callback Optional callback function
      * @returns Promise<Types.AlterWalResponse> - Promise resolving to the response
@@ -8565,7 +9006,7 @@ var __kinetica = (() => {
     /**
      * Ends the client session named by the X-Kinetica-Session HTTP header of
      * this request, dropping every session temp table (a table created in SQL
-     * as #name) that belongs to it.  Objects outside the session that depend
+     * as "#name") that belongs to it.  Objects outside the session that depend
      * on those tables are invalidated, not dropped.
      *
      * A client sends its session ID in the X-Kinetica-Session HTTP header to
@@ -8590,7 +9031,7 @@ var __kinetica = (() => {
     /**
      * Ends the client session named by the X-Kinetica-Session HTTP header of
      * this request, dropping every session temp table (a table created in SQL
-     * as #name) that belongs to it.  Objects outside the session that depend
+     * as "#name") that belongs to it.  Objects outside the session that depend
      * on those tables are invalidated, not dropped.
      *
      * A client sends its session ID in the X-Kinetica-Session HTTP header to
@@ -14607,13 +15048,9 @@ var __kinetica = (() => {
       }
     }
   };
-  GPUdb.VERSION = "7.2.3.7";
+  GPUdb.VERSION = "7.2.3.8";
   GPUdb.END_OF_SET = END_OF_SET;
-  GPUdb.encode = encode;
-  GPUdb.decode = decode;
-  GPUdb.decode_regular = decodeRegular;
-  GPUdb.decode_no_inf_nan = decodeNoInfNan;
-  GPUdb.api_version = "7.2.3.7";
+  GPUdb.api_version = "7.2.3.8";
   GPUdb.Type = Type;
   GPUdb.RingList = RingList;
   GPUdb.HA_FAILOVER_ORDER = Object.freeze({
@@ -14624,21 +15061,9 @@ var __kinetica = (() => {
     JSON: "json",
     BINARY: "binary"
   });
-  GPUdb.FAILOVER_TRIGGER_MESSAGES = Object.freeze([
-    "System shutting down",
-    "Unavailable: Draining HA queue",
-    "Kinetica is exiting",
-    "Connection refused",
-    "Connection reset",
-    "system-limited-fatal",
-    "Kinetica is offline",
-    "Query planner is not running",
-    "Kinetica is starting up",
-    "Kinetica is currently unable to process this message",
-    "Kinetica is restricted to admin users only",
-    "Unexpected end of file from server"
-  ]);
+  GPUdb.FAILOVER_TRIGGER_MESSAGES = SERVER_STATE_MESSAGES;
   GPUdb.DEFAULT_JOB_ENDPOINTS = ["/alter/table", "/alter/table/columns"];
+  GPUdb.DEFAULT_MAX_RETRIES = 3;
   GPUdb.JOB_POLL_INTERVAL = 5e3;
   GPUdb.AVRO_HEADERS = Object.freeze({
     "Accept": AVRO_CONTENT_TYPE,

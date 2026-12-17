@@ -87,6 +87,11 @@ class RingList {
         this.currentIndex = (this.currentIndex + 1) % this.items.length;
         return this.getCurrentItem();
     }
+    /** Moves back to the first item and returns it. */
+    reset() {
+        this.currentIndex = 0;
+        return this.getCurrentItem();
+    }
     getItems() {
         return [...this.items];
     }

@@ -53,6 +53,17 @@ export interface HttpResponse {
     bytes?: Uint8Array;
 }
 export interface HttpTransport {
+    /**
+     * Sends a request and resolves with its response, whatever the status;
+     * a rejection is a failure to get one. The transport may set
+     * `writtenInFull` on the error it rejects with -- `true` where the whole
+     * request body had been handed to the connection, `false` where it had
+     * not -- which the client reads to decide whether the server can have
+     * acted on the request: one not written in full is re-sent, one that was
+     * is re-sent only if safe to repeat, and an error that says nothing is
+     * taken as written in full. NodeHttpTransport marks its errors; a
+     * browser's fetch cannot tell.
+     */
     request(options: HttpRequestOptions): Promise<HttpResponse>;
     /**
      * Blocking counterpart of `request`, where the environment can provide

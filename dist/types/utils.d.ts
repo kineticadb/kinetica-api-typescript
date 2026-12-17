@@ -40,6 +40,8 @@ export declare class RingList<T> {
     constructor(items: T[], initialIndex?: number);
     getCurrentItem(): T;
     next(): T;
+    /** Moves back to the first item and returns it. */
+    reset(): T;
     getItems(): T[];
     size(): number;
 }

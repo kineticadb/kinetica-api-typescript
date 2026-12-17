@@ -2,6 +2,37 @@
 
 ## Version 7.2
 
+### Version 7.2.3.8 - 2026-12-17
+
+#### Added
+-   Option `max_retries` to change the number of automatic retries of failed
+    requests that may succeed on a sucessive attempt and that are known to not
+    have been fully received by the server.
+
+#### Changed
+-   A failed request's last fail-over will no longer land on a cluster it had
+    already tried.
+-   A request that fails names the causes met on every cluster tried.
+-   A reply that a rank failed while handling the request now fails over
+    instead of being returned to the caller.
+-   A reply that a rank is still rebuilding its HA client is retried with a
+    back-off delay before failing over. The standalone build's blocking path
+    re-sends without the wait.
+
+#### Fixed
+-   Concurrent requests that all failed over at once no longer fail over without
+    end.
+-   A refused login, or any other rejection answered with a status other than
+    200 or 400 -- or, for a WMS request, a 400 that is not a service
+    exception -- is now reported immediately instead of failing over.
+-   A TLS handshake that the server closes or resets is tried again, then
+    failed over; it used to be reported as a certificate problem.  A
+    certificate, trust or protocol failure is reported after one handshake.
+
+#### Notes
+-   Check `CHANGELOG-FUNCTIONS.md` for endpoint related changes.
+
+
 ### Version 7.2.3.7 - 2026-12-01
 
 #### Changed

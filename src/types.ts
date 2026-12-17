@@ -1102,7 +1102,7 @@ export interface AlterTableResponse {
 export interface AlterTableColumnsRequest {
     /** Table on which the operation will be performed. Must be an existing table or view, in [schema_name.]table_name format, using standard name resolution rules. */
     table_name: string;
-    /** List of alter table add/delete/change column requests - all for the same table. Each request is a map that includes 'column_name', 'action' and the options specific for the action. Note that the same options as in alter table requests but in the same map as the column name and the action. For example: [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_1','action':'add_column', 'type':'int','default_value':'1'}]. */
+    /** List of alter table add/delete/change column requests - all for the same table. Each request is a map that includes 'column_name', 'action' and the options specific for the action. Note that the same options as in alter table requests but in the same map as the column name and the action. A column added or renamed in the request cannot take the name of a column the table already has, even one that another change in the same request deletes or renames. For example: [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_3','action':'add_column', 'column_type':'int','column_default_value':'1'}]. */
     column_alterations: Record<string, string>[];
     /** Optional parameters. */
     options: Record<string, string>;
@@ -1119,7 +1119,7 @@ export interface AlterTableColumnsResponse {
     properties: Record<string, string[]>;
     /** Return the type label  (when changing a table, a new type may be created). */
     label: string;
-    /** List of alter table add/delete/change column requests - all for the same table. Each request is a map that includes 'column_name', 'action' and the options specific for the action. Note that the same options as in alter table requests but in the same map as the column name and the action. For example: [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_1','action':'add_column', 'type':'int','default_value':'1'}]. */
+    /** List of alter table add/delete/change column requests - all for the same table. Each request is a map that includes 'column_name', 'action' and the options specific for the action. Note that the same options as in alter table requests but in the same map as the column name and the action. A column added or renamed in the request cannot take the name of a column the table already has, even one that another change in the same request deletes or renames. For example: [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_3','action':'add_column', 'column_type':'int','column_default_value':'1'}]. */
     column_alterations: Record<string, string>[];
     /** Additional information. */
     info: Record<string, string>;
@@ -1218,7 +1218,7 @@ export interface AlterVideoResponse {
 }
 
 export interface AlterWalRequest {
-    /** List of tables to modify. An asterisk changes the system settings. */
+    /** List of tables to modify. An asterisk changes the system settings, which a table takes when it is created, and the settings of every table whose settings were not set for that table. */
     table_names: string[];
     /** Optional parameters. */
     options?: Record<string, string>;
@@ -4523,7 +4523,11 @@ export interface ShowFunctionsRequest {
 export interface ShowFunctionsResponse {
     /** List of scalar function names. */
     function_names: string[];
-    /** List of return types corresponding to `function_names`. */
+    /**
+     * List of return types corresponding to `function_names`. A return type
+     * starting with 'nullable ' means the function can return NULL even when
+     * no argument is NULL.
+     */
     return_types: string[];
     /** List of Lists of parameter types corresponding to `function_names`. */
     parameters: string[][];
@@ -5109,7 +5113,7 @@ export interface ShowWalResponse {
     capacities: number[];
     /** List of number of uncommitted entries. */
     uncommitted: number[][];
-    /** List of table WAL settings. */
+    /** List of table WAL settings. Each table's map also holds the key *user_set*, which is *TRUE* if the table's settings were set for that table, by `alter_wal` or by a WAL option when the table was created, and *FALSE* if they follow system-level `alter_wal` changes. A table that saved WAL settings before this key existed reports *TRUE*. */
     settings: Record<string, string>[];
     /** Additional information. */
     info: Record<string, string>;
